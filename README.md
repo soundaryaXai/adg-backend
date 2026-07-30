@@ -60,6 +60,38 @@ signed JWT — verified by test, see below.
   events. `installation` and `push` handlers are marked with `TODO
   (ingestion-service)` for the parts that need a real API call.
 
+## Automatic scanning on push (`app/worker.py`)
+
+`POST /integrations/github/webhook` now does real work on a `push` event
+instead of just logging a `TODO`:
+
+1. Verifies the HMAC signature (as before).
+2. Looks up the `Repository` row by `full_name` from the payload.
+3. Finds every `Service` linked to that repository.
+4. Enqueues `adg.scan_repo` on Celery for each one — the webhook handler
+   returns immediately (GitHub's delivery times out at 10s; ingestion
+   shouldn't run on that request thread).
+5. The Celery worker picks up the task in its own process, opens its own
+   DB session (session-per-task, not shared across the worker), and runs
+   the exact same `scan_repo_into_service` pipeline the manual endpoint
+   uses.
+
+**Tested for real**, not just read over: brought up an actual Redis
+broker and a real Celery worker process (`celery -A app.worker worker`),
+sent a real signed webhook, and confirmed the task was received, executed
+in the worker's own process, hit the real GitHub API, and — since this
+environment's shared IP is still rate-limited from earlier testing —
+failed with a real `403`, which was caught cleanly: the task returned a
+structured error result instead of crashing, the DB transaction rolled
+back with zero partial writes (`live_topology` unchanged, zero drift
+events created), and no retry storm was triggered.
+
+**Known simplification, flagged rather than fixed:** a GitHub rate-limit
+error and a genuinely broken repo config are both currently treated as
+"catch and report" rather than "retry with backoff." Worth distinguishing
+429/403-rate-limit responses (retry later) from 404/422 (don't retry,
+surface to the person) once this runs against real traffic volume.
+
 ## GitHub ingestion (`app/integrations/`)
 
 - **`github_app_auth.py`** — GitHub App authentication: signs the App-level
@@ -195,9 +227,11 @@ DB in CI) is a natural next addition.
 
 ## Next steps (pick one)
 
-- Wire webhook events to Celery tasks that call `scan_repo_into_service`
-  automatically on push/install, instead of the manual API trigger.
+- Distinguish retryable (rate-limit) vs. non-retryable (bad config) errors
+  in `scan_repo_task`'s exception handling.
 - Rego/OPA policy evaluation to replace the hardcoded severity defaults.
-- Repository auto-discovery from `list_installation_repos()`.
+- Repository auto-discovery from `list_installation_repos()`, so
+  `installation.created` webhook events create `Repository` rows
+  automatically instead of requiring `owner`/`repo` to be entered by hand.
 - Frontend: wire the dashboard prototype up to this API instead of mock
   data.

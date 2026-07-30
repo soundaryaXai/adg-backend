@@ -27,8 +27,10 @@ from app.database import get_db
 from app.integrations.github_app_auth import GitHubAppConfigError, get_installation_token
 from app.integrations.ingestion import scan_repo_into_service
 from app.models.organization import Organization
+from app.models.repository import Repository
 from app.models.service import Service
 from app.schemas.service import ScanRepoRequest
+from app.worker import scan_repo_task
 
 router = APIRouter(prefix="/integrations/github", tags=["integrations"])
 logger = logging.getLogger("adg.integrations.github")
@@ -78,9 +80,10 @@ async def install_callback(
 @router.post("/webhook", status_code=status.HTTP_202_ACCEPTED)
 async def github_webhook(
     request: Request,
+    db: AsyncSession = Depends(get_db),
     x_hub_signature_256: str | None = Header(default=None),
     x_github_event: str | None = Header(default=None),
-) -> dict[str, str]:
+) -> dict:
     """Receives GitHub App webhook deliveries. Every delivery's HMAC
     signature is verified against GITHUB_WEBHOOK_SECRET before the payload
     is trusted at all — an unverifiable delivery is rejected outright, not
@@ -99,18 +102,41 @@ async def github_webhook(
         action = payload.get("action")
         account = payload.get("installation", {}).get("account", {}).get("login")
         logger.info("github_webhook installation action=%s account=%s", action, account)
-        # TODO(ingestion-service): on action == "created", call the GitHub
-        # API with this installation's token, list repos, and create
-        # Repository rows. On "deleted", deactivate the matching rows.
+        # TODO(repo-auto-discovery): on action == "created", call
+        # list_installation_repos() and create Repository rows. On
+        # "deleted", deactivate the matching rows.
         return {"status": "accepted", "event": "installation", "action": action or "unknown"}
 
     if x_github_event == "push":
         repo_full_name = payload.get("repository", {}).get("full_name")
         commit_sha = payload.get("after")
+        ref = payload.get("ref", "")
+        branch = ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else None
         logger.info("github_webhook push repo=%s commit=%s", repo_full_name, commit_sha)
-        # TODO(ingestion-service): trigger a static-analysis re-scan for
-        # the affected repo's services and re-run drift detection.
-        return {"status": "accepted", "event": "push"}
+
+        if not repo_full_name:
+            return {"status": "accepted", "event": "push", "scans_queued": 0}
+
+        repo_result = await db.execute(
+            select(Repository).where(Repository.full_name == repo_full_name)
+        )
+        repository = repo_result.scalar_one_or_none()
+        if not repository:
+            # No repo connected under this full_name yet — nothing to scan.
+            return {"status": "accepted", "event": "push", "scans_queued": 0}
+
+        services_result = await db.execute(
+            select(Service).where(Service.repository_id == repository.id)
+        )
+        services = list(services_result.scalars().all())
+
+        owner, _, repo_name = repo_full_name.partition("/")
+        queued = []
+        for service in services:
+            scan_repo_task.delay(str(service.id), owner, repo_name, branch)
+            queued.append(str(service.id))
+
+        return {"status": "accepted", "event": "push", "scans_queued": len(queued), "service_ids": queued}
 
     return {"status": "accepted", "event": x_github_event or "unknown"}
 
