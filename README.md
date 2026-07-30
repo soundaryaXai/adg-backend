@@ -86,11 +86,26 @@ structured error result instead of crashing, the DB transaction rolled
 back with zero partial writes (`live_topology` unchanged, zero drift
 events created), and no retry storm was triggered.
 
-**Known simplification, flagged rather than fixed:** a GitHub rate-limit
-error and a genuinely broken repo config are both currently treated as
-"catch and report" rather than "retry with backoff." Worth distinguishing
-429/403-rate-limit responses (retry later) from 404/422 (don't retry,
-surface to the person) once this runs against real traffic volume.
+**Retryable vs. non-retryable errors are distinguished for real**
+(`app/integrations/github_client.py::_classify_error`,
+`app/worker.py::scan_repo_task`): primary rate limits (403/429 with a
+zeroed `X-RateLimit-Remaining`) and secondary rate limits (`Retry-After`
+header) are retried with a countdown computed from GitHub's own
+`X-RateLimit-Reset` or `Retry-After` value, not a fixed backoff guess.
+Transient 5xx and network-level failures (timeout, connection error) are
+also retryable. A 404 (repo doesn't exist), 401 (bad token), or a 403
+*without* a rate-limit signal (genuine permission denial) are not — Celery
+retrying those would just hammer something that will never succeed.
+
+Verified against real data, not just unit tests: enqueued the task
+directly against `fjblsouza/flask-redis` while this environment's shared
+IP was still rate-limited from earlier testing. GitHub returned a real
+`403` with `X-RateLimit-Reset` ~202 seconds out; the classifier computed
+that exact countdown, and Celery's log shows `retry: Retry in 202s`
+instead of giving up. The classification logic itself is also covered by
+7 tests in `tests/test_github_error_classification.py` using real
+`httpx.Response` objects (not mocks) for the cases that can't be forced
+against a live rate-limited API on demand — 404, 401, plain 403, 5xx.
 
 ## GitHub ingestion (`app/integrations/`)
 
@@ -227,8 +242,6 @@ DB in CI) is a natural next addition.
 
 ## Next steps (pick one)
 
-- Distinguish retryable (rate-limit) vs. non-retryable (bad config) errors
-  in `scan_repo_task`'s exception handling.
 - Rego/OPA policy evaluation to replace the hardcoded severity defaults.
 - Repository auto-discovery from `list_installation_repos()`, so
   `installation.created` webhook events create `Repository` rows
